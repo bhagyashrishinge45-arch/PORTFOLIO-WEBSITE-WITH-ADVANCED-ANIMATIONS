@@ -1,0 +1,136 @@
+// ================= IMPORTS =================
+const express = require("express");
+const http = require("http");
+const mongoose = require("mongoose");
+const { Server } = require("socket.io");
+
+// ================= SETUP =================
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+// ================= DATABASE =================
+mongoose.connect("mongodb://127.0.0.1:27017/collab-editor");
+
+const Document = mongoose.model("Document", new mongoose.Schema({
+  _id: String,
+  data: Object,
+}));
+
+// ================= SOCKET =================
+io.on("connection", (socket) => {
+  socket.on("get-document", async (docId) => {
+    const document = await findOrCreateDocument(docId);
+
+    socket.join(docId);
+    socket.emit("load-document", document.data);
+
+    socket.on("send-changes", (delta) => {
+      socket.broadcast.to(docId).emit("receive-changes", delta);
+    });
+
+    socket.on("save-document", async (data) => {
+      await Document.findByIdAndUpdate(docId, { data });
+    });
+  });
+});
+
+async function findOrCreateDocument(id) {
+  if (!id) return;
+
+  const doc = await Document.findById(id);
+  if (doc) return doc;
+
+  return await Document.create({ _id: id, data: "" });
+}
+
+// ================= FRONTEND (REACT) =================
+app.get("/", (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html>
+<head>
+  <title>React Collaborative Editor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <!-- React CDN -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+
+  <!-- Babel -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- Quill -->
+  <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
+  <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
+
+  <style>
+    body { margin: 0; }
+    #editor { height: 100vh; }
+  </style>
+</head>
+
+<body>
+<div id="root"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+
+<script type="text/babel">
+
+const { useEffect, useRef } = React;
+
+function App() {
+  const editorRef = useRef(null);
+
+  useEffect(() => {
+    const socket = io();
+
+    const quill = new Quill(editorRef.current, {
+      theme: "snow",
+    });
+
+    const docId = window.location.pathname.substring(1) || "default-doc";
+
+    quill.disable();
+    quill.setText("Loading...");
+
+    socket.emit("get-document", docId);
+
+    socket.on("load-document", (data) => {
+      quill.setContents(data);
+      quill.enable();
+    });
+
+    quill.on("text-change", (delta, oldDelta, source) => {
+      if (source !== "user") return;
+      socket.emit("send-changes", delta);
+    });
+
+    socket.on("receive-changes", (delta) => {
+      quill.updateContents(delta);
+    });
+
+    const interval = setInterval(() => {
+      socket.emit("save-document", quill.getContents());
+    }, 2000);
+
+    return () => clearInterval(interval);
+
+  }, []);
+
+  return <div id="editor" ref={editorRef}></div>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+
+</script>
+
+</body>
+</html>
+  `);
+});
+
+// ================= START =================
+server.listen(5000, () => {
+  console.log("Server running at http://localhost:5000");
+});
